@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Square fetch timing</title>
+<style>
+  body { font: 16px/1.45 -apple-system, system-ui, sans-serif; margin: 0; padding: 16px; max-width: 640px; color: #1d2329; background: #fafaf7; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p { margin: 8px 0; }
+  .muted { color: #5c6670; font-size: 14px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
+  button, select { font: inherit; padding: 10px 14px; border-radius: 10px; border: 1px solid #b9c0c6; background: #fff; }
+  button.primary { background: #23533f; color: #fff; border-color: #23533f; }
+  button:disabled { opacity: 0.5; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; margin: 12px 0; }
+  th, td { text-align: right; padding: 6px 4px; border-bottom: 1px solid #e3e6e8; }
+  th:first-child, td:first-child { text-align: left; }
+  #status { font-weight: 600; }
+  pre { white-space: pre-wrap; font-size: 12px; background: #fff; border: 1px solid #e3e6e8; border-radius: 8px; padding: 8px; }
+</style>
+</head>
+<body>
+<h1>Square fetch timing</h1>
+<p class="muted">Times bringing map squares over Table Mountain onto this phone: one square, a 3 by 3 block, and the block with its coarser files, each first from files nobody has fetched and then again. Map data only (OpenStreetMap and public heights). Issue 0480.</p>
+
+<div class="row">
+  <select id="net" aria-label="Connection">
+    <option value="">Which connection?</option>
+    <option>Wi-Fi</option>
+    <option>Mobile data</option>
+  </select>
+  <button class="primary" id="run">Run</button>
+  <button id="copy" disabled>Copy results</button>
+</div>
+<p id="status">Pick the connection, then Run. It takes under a minute.</p>
+<p class="muted" id="hostline"></p>
+<p class="muted" id="slotline"></p>
+
+<table id="table" hidden>
+  <thead><tr><th>What</th><th>Pass</th><th>Time</th><th>Data</th><th>Answered by</th></tr></thead>
+  <tbody></tbody>
+</table>
+<pre id="out" hidden></pre>
+
+<script type="module">
+// The square fetch timing page's logic (issue 0480): which square files each reading fetches, where from, and how it
+// names the protocol and the store or edge that answered. Plain JS with no imports, because build.mts inlines it into the
+// page (with `export ` stripped); held by scripts/fetch-squares.test.ts.
+
+const SQUARE_ZOOM = 14;
+/** The coarser files a block also needs at a first visit: the near ones (zooms 10 to 13), as the note on the tile set counts them. */
+const COARSE_ZOOMS = [12, 10];
+/** The three readings, in the order the page takes them. */
+const READINGS = ["one", "block", "coarse"];
+
+/** The zoom-14 square holding a place. */
+function squareAt(lat, lon) {
+  const n = 2 ** SQUARE_ZOOM;
+  const r = (lat * Math.PI) / 180;
+  return {
+    x: Math.floor(((lon + 180) / 360) * n),
+    y: Math.floor(((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n),
+  };
+}
+
+const keyOf = (z, x, y) => `${z}-${x}-${y}`;
+
+/**
+ * The files of each reading around the square `c`, as "z-x-y" keys: `one` the square; `block` the 3 by 3 block around
+ * it, row by row; `coarse` the block and then the zoom-12 and zoom-10 files it lies under, each once. Throws when the
+ * set (`files`, the index's [z, x, y, ...] rows) lacks one.
+ */
+function blockPlan(files, c) {
+  const held = new Set(files.map(([z, x, y]) => keyOf(z, x, y)));
+  const block = [];
+  for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) block.push([c.x + dx, c.y + dy]);
+  const coarse = [];
+  for (const g of COARSE_ZOOMS) {
+    const s = SQUARE_ZOOM - g;
+    for (const [x, y] of [...block].sort((a, b) => a[1] - b[1] || a[0] - b[0])) {
+      const k = keyOf(g, x >> s, y >> s);
+      if (!coarse.includes(k)) coarse.push(k);
+    }
+  }
+  const plan = { one: [keyOf(SQUARE_ZOOM, c.x, c.y)], block: block.map(([x, y]) => keyOf(SQUARE_ZOOM, x, y)) };
+  plan.coarse = [...plan.block, ...coarse.sort((a, b) => Number(b.split("-")[0]) - Number(a.split("-")[0]) || a.localeCompare(b, "en", { numeric: true }))];
+  const missing = plan.coarse.filter((k) => !held.has(k));
+  if (missing.length) throw new Error(`the set does not hold ${missing.join(", ")}`);
+  return plan;
+}
+
+/** Where a slot's copy of a file lives: each reading of each slot has keys of its own, so its first fetch is cold. */
+function slotPath(slot, reading, key) {
+  return `s${String(slot).padStart(2, "0")}/${reading}/${key}.sq`;
+}
+
+/** The folder the page fetches from: `?host=` when given (scheme optional), otherwise the page's own folder. No trailing slash. */
+function baseOf(search, href) {
+  const host = new URLSearchParams(search).get("host");
+  if (host) return (/^https?:\/\//.test(host) ? host : `https://${host}`).replace(/\/+$/, "");
+  const u = new URL(href);
+  return `${u.origin}${u.pathname.replace(/\/[^/]*$/, "")}`;
+}
+
+const last = (v) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean).pop() ?? "";
+
+/** Which store or edge answered, from the response's headers (`h.get(name)`): Tigris's region, Fastly's cache, Cloudflare's place. */
+function edgeOf(h) {
+  const tigris = h.get("x-tigris-served-from");
+  if (tigris) return `tigris ${tigris}`;
+  const fastly = last(h.get("x-served-by"));
+  if (fastly) return `fastly ${fastly.split("-").pop()} ${last(h.get("x-cache")) || "?"}`.trim();
+  const ray = h.get("cf-ray");
+  if (ray) return `cloudflare ${ray.split("-").pop()} ${h.get("cf-cache-status") ?? "?"}`;
+  const server = h.get("server");
+  return `unknown${server ? ` (server ${server})` : ""}`;
+}
+
+/** A resource timing's protocol as h1, h2 or h3. */
+function protocolOf(next) {
+  if (!next) return "unknown";
+  if (next.startsWith("http/1")) return "h1";
+  if (next === "h2" || next === "h3") return next;
+  return next;
+}
+
+
+const PLAN = {"built":"2026-12-21T19:16:17.536Z","version":"7c727d03afbdbe30","place":{"name":"Table Mountain","lat":-33.9625,"lon":18.4031},"square":"14/9029/9837","slots":8,"readings":{"one":["14-9029-9837"],"block":["14-9028-9836","14-9029-9836","14-9030-9836","14-9028-9837","14-9029-9837","14-9030-9837","14-9028-9838","14-9029-9838","14-9030-9838"],"coarse":["14-9028-9836","14-9029-9836","14-9030-9836","14-9028-9837","14-9029-9837","14-9030-9837","14-9028-9838","14-9029-9838","14-9030-9838","12-2257-2459","10-564-614"]},"files":[["14-9029-9837",103035],["14-9028-9836",80414],["14-9029-9836",122798],["14-9030-9836",109758],["14-9028-9837",97743],["14-9030-9837",112897],["14-9028-9838",106065],["14-9029-9838",90167],["14-9030-9838",94550],["12-2257-2459",299949],["10-564-614",337243]]};
+const $ = (id) => document.getElementById(id);
+const q = new URLSearchParams(location.search);
+const base = baseOf(location.search, location.href);
+const LABEL = { one: "one square", block: "3 by 3 block", coarse: "block and coarser files" };
+
+// Slot 1 is the Mac's; the phone takes 2 and up and remembers, per host, which it has used.
+const usedKey = `fetch-0480-used:${base}`;
+const used = JSON.parse(localStorage.getItem(usedKey) || "[]");
+let slot = Number(q.get("slot")) || 0;
+if (!slot) { for (let s = 2; s <= PLAN.slots; s++) if (!used.includes(s)) { slot = s; break; } }
+$("hostline").textContent = `Fetching from ${base}`;
+$("slotline").textContent = slot
+  ? `Run slot ${slot}: ${used.includes(slot) ? "already used on this phone, so the first pass may not be cold" : "not fetched before"}. ${PLAN.slots - 1 - used.filter((s) => s > 1).length} fresh slots left.`
+  : "Every slot has been used on this phone; ask for more.";
+if (!slot) $("run").disabled = true;
+if (q.get("net")) $("net").value = q.get("net");
+
+const sizeOf = new Map(PLAN.files.map(([k, n]) => [k, n]));
+const kb = (n) => n >= 1048576 ? `${(n / 1048576).toFixed(2)} MB` : `${Math.round(n / 1024)} KB`;
+const lines = [];
+
+function timingOf(url) { return performance.getEntriesByName(url).pop(); }
+
+async function get(url, tally) {
+  const r = await fetch(url, { cache: "no-store" });
+  if (!r.ok) throw new Error(`${r.status} for ${url}`);
+  const b = await r.arrayBuffer();
+  tally.requests++; tally.bytes += b.byteLength;
+  const e = edgeOf(r.headers);
+  tally.edges[e] = (tally.edges[e] || 0) + 1;
+  const st = /total;dur=([\d.]+)/.exec(r.headers.get("server-timing") || "");
+  if (st) tally.storeMs.push(Number(st[1]));
+  return b.byteLength;
+}
+
+async function reading(name) {
+  const tally = { requests: 0, bytes: 0, edges: {}, storeMs: [], protocols: {} };
+  const urls = PLAN.readings[name].map((k) => [k, `${base}/${slotPath(slot, name, k)}`]);
+  const t = performance.now();
+  const sizes = await Promise.all(urls.map(([, u]) => get(u, tally)));
+  const ms = performance.now() - t;
+  const wrong = urls.filter(([k], i) => sizes[i] !== sizeOf.get(k)).map(([k]) => k);
+  if (wrong.length) throw new Error(`bytes differ from the index for ${wrong.join(", ")}`);
+  for (const [, u] of urls) { const p = protocolOf(timingOf(u)?.nextHopProtocol); tally.protocols[p] = (tally.protocols[p] || 0) + 1; }
+  return { ms, tally };
+}
+
+const tally = (o) => Object.entries(o).map(([k, n]) => `${k} x${n}`).join(", ");
+
+async function run() {
+  const net = $("net").value || q.get("net") || "unstated";
+  $("run").disabled = true; $("table").hidden = false;
+  if (!used.includes(slot)) { used.push(slot); localStorage.setItem(usedKey, JSON.stringify(used)); }
+  const ua = navigator.userAgent.replace(/^Mozilla\/5\.0 /, "");
+  lines.push(`fetch-0480 | slot ${slot} | ${net} | ${new Date().toISOString()} | ${base}`);
+  lines.push(`device: ${ua}`);
+  lines.push(`squares: ${PLAN.place.name} ${PLAN.square}, set ${PLAN.version}`);
+
+  // Round trip: six small requests one after another on one connection; the first opens it and is reported apart.
+  $("status").textContent = "Timing round trips ...";
+  const pings = [];
+  let pingEdge = "", connect = "";
+  for (let i = 0; i < 6; i++) {
+    const url = `${base}/ping.txt`;
+    performance.clearResourceTimings();
+    const t = performance.now();
+    const r = await fetch(url, { cache: "no-store" });
+    await r.arrayBuffer();
+    pings.push(performance.now() - t);
+    pingEdge = edgeOf(r.headers);
+    const e = timingOf(url);
+    if (i === 0 && e) connect = e.connectEnd - e.connectStart > 0 ? `; a new connection, set up in ${(e.connectEnd - e.connectStart).toFixed(0)} ms (TCP and TLS)` : "; on the page's own connection";
+  }
+  const first = pings.shift();
+  const med = [...pings].sort((a, b) => a - b)[2];
+  lines.push(`round trip: median ${med.toFixed(0)} ms of 5 (${pings.map((p) => p.toFixed(0)).join(", ")}); first ${first.toFixed(0)} ms${connect}; answered by ${pingEdge}`);
+  performance.clearResourceTimings();
+
+  for (const pass of ["cold", "warm"]) {
+    for (const name of READINGS) {
+      $("status").textContent = `${pass}: ${LABEL[name]} ...`;
+      let line;
+      try {
+        const { ms, tally: t } = await reading(name);
+        const sm = [...t.storeMs].sort((a, b) => a - b);
+        const store = sm.length ? ` | store time median ${sm[sm.length >> 1]} max ${sm[sm.length - 1]} ms` : "";
+        line = `${pass} ${name} | ${ms.toFixed(0)} ms | ${t.requests} files | ${t.bytes} B | ${tally(t.protocols)} | ${tally(t.edges)}${store}`;
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td>${LABEL[name]}</td><td>${pass}</td><td>${(ms / 1000).toFixed(2)} s</td><td>${kb(t.bytes)}</td><td>${Object.keys(t.edges).join(", ")}</td>`;
+        $("table").querySelector("tbody").appendChild(tr);
+      } catch (e) {
+        line = `${pass} ${name} | ERROR ${e.message}`;
+      }
+      lines.push(line);
+      performance.clearResourceTimings();
+    }
+  }
+
+  $("out").textContent = lines.join("\n");
+  $("out").hidden = false;
+  $("copy").disabled = false;
+  $("status").textContent = "Done. Copy the results and paste them back.";
+  document.title = "done";
+}
+
+$("run").addEventListener("click", () => { run().catch((e) => { $("status").textContent = `Failed: ${e.message}`; document.title = "failed"; }); });
+$("copy").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText(lines.join("\n")); $("status").textContent = "Copied."; }
+  catch { const r = document.createRange(); r.selectNodeContents($("out")); getSelection().removeAllRanges(); getSelection().addRange(r); $("status").textContent = "Selected: use Copy from the menu."; }
+});
+if (q.get("auto")) $("run").click();
+</script>
+</body>
+</html>
